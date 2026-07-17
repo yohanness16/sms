@@ -1,8 +1,7 @@
 import bcrypt from "bcryptjs";
-import { PrismaClient, PaymentMethod, UserRole } from "@prisma/client";
+import { Prisma, PaymentMethod, UserRole } from "@prisma/client";
+import { prisma, runAsTenant } from "../src/index.js";
 import { computeAuditHash, GENESIS_HASH, AuditEventType } from "@bunabiz/domain";
-
-const prisma = new PrismaClient();
 
 const products = [
   { sku: "COF-001", name: "Espresso", nameAm: "ኤስፕሬሶ", price: 35, stockQty: 100 },
@@ -28,157 +27,163 @@ const products = [
 ];
 
 async function appendAudit(
+  tx: Prisma.TransactionClient,
   tenantId: string,
   eventType: string,
   payload: unknown,
 ) {
-  const last = await prisma.auditEvent.findFirst({
+  const last = await tx.auditEvent.findFirst({
     where: { tenantId },
     orderBy: { createdAt: "desc" },
   });
   const prevHash = last?.hash ?? GENESIS_HASH;
-  const createdAt = new Date().toISOString();
+  const createdAt = new Date();
   const hash = computeAuditHash({
     prevHash,
     tenantId,
     eventType,
     payload,
-    createdAt,
+    createdAt: createdAt.toISOString(),
   });
 
-  return prisma.auditEvent.create({
+  return tx.auditEvent.create({
     data: {
       tenantId,
       eventType,
       payload: payload as object,
       prevHash,
       hash,
-      createdAt: new Date(createdAt),
+      createdAt,
     },
   });
 }
 
 async function main() {
-  await prisma.auditEvent.deleteMany();
-  await prisma.syncOperation.deleteMany();
-  await prisma.saleLine.deleteMany();
-  await prisma.sale.deleteMany();
-  await prisma.product.deleteMany();
-  await prisma.user.deleteMany();
-  await prisma.outlet.deleteMany();
-  await prisma.tenant.deleteMany();
-
-  const tenant = await prisma.tenant.create({
-    data: {
-      name: "Buna Café",
-      tin: "0000123456",
-      locale: "am",
-    },
-  });
-
-  const outlet = await prisma.outlet.create({
-    data: {
-      tenantId: tenant.id,
-      name: "Bole Branch",
-      address: "Addis Ababa, Bole",
-    },
-  });
-
-  const passwordHash = await bcrypt.hash("password123", 10);
-
-  const owner = await prisma.user.create({
-    data: {
-      tenantId: tenant.id,
-      outletId: outlet.id,
-      email: "owner@bunacafe.et",
-      passwordHash,
-      name: "Abebe Kebede",
-      role: UserRole.OWNER,
-    },
-  });
-
-  await prisma.user.create({
-    data: {
-      tenantId: tenant.id,
-      outletId: outlet.id,
-      email: "cashier@bunacafe.et",
-      passwordHash,
-      name: "Sara Tadesse",
-      role: UserRole.CASHIER,
-    },
-  });
-
-  const createdProducts = await Promise.all(
-    products.map((p) =>
-      prisma.product.create({
-        data: {
-          tenantId: tenant.id,
-          outletId: outlet.id,
-          sku: p.sku,
-          name: p.name,
-          nameAm: p.nameAm,
-          price: p.price,
-          stockQty: p.stockQty,
-        },
-      }),
-    ),
-  );
-
-  await appendAudit(tenant.id, AuditEventType.USER_REGISTERED, {
-    userId: owner.id,
-    email: owner.email,
-  });
-
-  for (const p of createdProducts.slice(0, 3)) {
-    await appendAudit(tenant.id, AuditEventType.PRODUCT_CREATED, {
-      productId: p.id,
-      sku: p.sku,
+  // RLS is enabled on the data tables, so clearing must happen inside each
+  // tenant's scope (Tenant itself has no RLS and is cleared afterwards).
+  const existing = await prisma.tenant.findMany({ select: { id: true } });
+  for (const t of existing) {
+    await runAsTenant(prisma, t.id, async (tx) => {
+      await tx.auditEvent.deleteMany();
+      await tx.syncOperation.deleteMany();
+      await tx.saleLine.deleteMany();
+      await tx.sale.deleteMany();
+      await tx.product.deleteMany();
+      await tx.user.deleteMany();
+      await tx.outlet.deleteMany();
     });
+    await prisma.tenant.delete({ where: { id: t.id } });
   }
 
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
+  const tenant = await prisma.tenant.create({
+    data: { name: "Buna Café", tin: "0000123456", locale: "am" },
+  });
 
-  const sale1Lines = [
-    { product: createdProducts[0], qty: 2 },
-    { product: createdProducts[4], qty: 1 },
-  ];
-  const subtotal1 = sale1Lines.reduce(
-    (s, l) => s + Number(l.product.price) * l.qty,
-    0,
-  );
-  const vat1 = subtotal1 * 0.15;
-  const total1 = subtotal1 + vat1;
-
-  const sale1 = await prisma.sale.create({
-    data: {
-      tenantId: tenant.id,
-      outletId: outlet.id,
-      total: total1,
-      vatAmount: vat1,
-      paymentMethod: PaymentMethod.CASH,
-      createdAt: yesterday,
-      lines: {
-        create: sale1Lines.map((l) => ({
-          productId: l.product.id,
-          qty: l.qty,
-          unitPrice: l.product.price,
-          lineTotal: Number(l.product.price) * l.qty,
-        })),
+  await runAsTenant(prisma, tenant.id, async (tx) => {
+    const outlet = await tx.outlet.create({
+      data: {
+        tenantId: tenant.id,
+        name: "Bole Branch",
+        address: "Addis Ababa, Bole",
       },
-    },
-  });
+    });
 
-  await appendAudit(tenant.id, AuditEventType.SALE_CREATED, {
-    saleId: sale1.id,
-    total: total1,
-  });
+    const passwordHash = await bcrypt.hash("password123", 10);
 
-  console.log("Seed complete:");
-  console.log("  Tenant:", tenant.name, tenant.id);
-  console.log("  Owner: owner@bunacafe.et / password123");
-  console.log("  Cashier: cashier@bunacafe.et / password123");
-  console.log("  Products:", createdProducts.length);
+    const owner = await tx.user.create({
+      data: {
+        tenantId: tenant.id,
+        outletId: outlet.id,
+        email: "owner@bunacafe.et",
+        passwordHash,
+        name: "Abebe Kebede",
+        role: UserRole.OWNER,
+      },
+    });
+
+    await tx.user.create({
+      data: {
+        tenantId: tenant.id,
+        outletId: outlet.id,
+        email: "cashier@bunacafe.et",
+        passwordHash,
+        name: "Sara Tadesse",
+        role: UserRole.CASHIER,
+      },
+    });
+
+    const createdProducts = await Promise.all(
+      products.map((p) =>
+        tx.product.create({
+          data: {
+            tenantId: tenant.id,
+            outletId: outlet.id,
+            sku: p.sku,
+            name: p.name,
+            nameAm: p.nameAm,
+            price: p.price,
+            stockQty: p.stockQty,
+          },
+        }),
+      ),
+    );
+
+    await appendAudit(tx, tenant.id, AuditEventType.USER_REGISTERED, {
+      userId: owner.id,
+      email: owner.email,
+    });
+
+    for (const p of createdProducts.slice(0, 3)) {
+      await appendAudit(tx, tenant.id, AuditEventType.PRODUCT_CREATED, {
+        productId: p.id,
+        sku: p.sku,
+      });
+    }
+
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+
+    const sale1Lines = [
+      { product: createdProducts[0], qty: 2 },
+      { product: createdProducts[4], qty: 1 },
+    ];
+    const subtotal1 = sale1Lines.reduce(
+      (s, l) => s + Number(l.product.price) * l.qty,
+      0,
+    );
+    const vat1 = subtotal1 * 0.15;
+    const total1 = subtotal1 + vat1;
+
+    const sale1 = await tx.sale.create({
+      data: {
+        tenantId: tenant.id,
+        outletId: outlet.id,
+        total: total1,
+        vatAmount: vat1,
+        paymentMethod: PaymentMethod.CASH,
+        createdAt: yesterday,
+        lines: {
+          create: sale1Lines.map((l) => ({
+            productId: l.product.id,
+            qty: l.qty,
+            unitPrice: l.product.price,
+            lineTotal: Number(l.product.price) * l.qty,
+          })),
+        },
+      },
+    });
+
+    await appendAudit(tx, tenant.id, AuditEventType.SALE_CREATED, {
+      saleId: sale1.id,
+      total: total1,
+    });
+
+    console.log("Seed complete:");
+    console.log("  Tenant:", tenant.name, tenant.id);
+    console.log("  Owner: owner@bunacafe.et / password123");
+    console.log("  Cashier: cashier@bunacafe.et / password123");
+    console.log("  Products:", createdProducts.length);
+  });
 }
 
 main()

@@ -136,6 +136,7 @@ model SaleLine {
   product Product @relation(fields: [productId], references: [id])
 
   @@index([saleId])
+  @@index([productId])
 }
 
 model SyncOperation {
